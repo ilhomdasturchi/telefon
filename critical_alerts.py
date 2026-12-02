@@ -159,6 +159,25 @@ def _alert_id(alert: dict[str, Any]) -> str:
     return str(alert.get("id") or "").strip()
 
 
+def _is_dial_once(alert: dict[str, Any]) -> bool:
+    """Ping (and any alert flagged dialOnce) is one ring. Vazifa schedules the next call."""
+    meta = alert.get("meta") if isinstance(alert.get("meta"), dict) else {}
+    if meta.get("dialOnce"):
+        return True
+    return str(alert.get("code") or "").strip().upper() == "PING_DOWN"
+
+
+class AnnounceResult:
+    """played: the message was delivered. rang: the handset was actually called."""
+
+    def __init__(self, played: bool = False, rang: bool = False):
+        self.played = bool(played)
+        self.rang = bool(rang)
+
+    def __bool__(self) -> bool:
+        return self.played
+
+
 def combine_alert_speaks(alerts: list[dict[str, Any]]) -> str:
     """Summarize one or many alerts into a single spoken body."""
     lines = [_alert_speak_line(a) for a in alerts]
@@ -262,10 +281,10 @@ def announce_alerts_on_phone(
 ) -> bool:
     """Dial once: TTS message once, play it, prerecorded qaytaraman, same message again."""
     if not alerts:
-        return True
+        return AnnounceResult(played=True, rang=False)
     if pbx.call:
         print("[critical] phone busy — will retry", flush=True)
-        return False
+        return AnnounceResult(played=False, rang=False)
 
     import tempfile
     from pathlib import Path
@@ -290,9 +309,10 @@ def announce_alerts_on_phone(
         )
 
     ok = pbx.dial(extension, ring_seconds=ring_sec, connect_tone=False)
+    rang = True
     if not ok or not pbx.call or not pbx.call.remote_rtp:
         print(f"[critical] no answer / dial failed (rang {ring_sec:.0f}s)", flush=True)
-        return False
+        return AnnounceResult(played=False, rang=True)
 
     call = pbx.call
     rtp_bind = bind_ip
@@ -327,7 +347,7 @@ def announce_alerts_on_phone(
         if repeats >= 2:
             if not pbx.call:
                 print("[critical] call dropped mid-announce", flush=True)
-                return False
+                return AnnounceResult(played=False, rang=True)
             bridge_wav = _bridge_wav_path()
             if bridge_wav is None:
                 # Last resort: one-shot TTS for bridge word only
@@ -348,12 +368,12 @@ def announce_alerts_on_phone(
                 _play_wav_path(bridge, bridge_wav, label="bridge")
             if not pbx.call:
                 print("[critical] call dropped mid-announce", flush=True)
-                return False
+                return AnnounceResult(played=False, rang=True)
             _play_wav_path(bridge, msg_path, label="msg-2")
-        return True
+        return AnnounceResult(played=True, rang=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[critical] announce error: {exc}", flush=True)
-        return False
+        return AnnounceResult(played=False, rang=rang)
     finally:
         if delete_msg and msg_path is not None:
             try:
@@ -441,21 +461,21 @@ class CriticalAlertPoller:
         if t and t.is_alive():
             t.join(timeout=3.0)
 
-    def _poll_once(self) -> tuple[float, list[dict[str, Any]], str]:
-        """Return (interval, alerts, username). Empty alerts on soft failures."""
+    def _poll_once(self) -> tuple[float, list[dict[str, Any]], str, bool]:
+        """Return (interval, alerts, username, ok). ok is False on network/HTTP errors."""
         interval = self.default_interval
         try:
             status, body = poll_critical(self.base_url, self.key)
         except Exception as exc:  # noqa: BLE001
             print(f"[critical] poll error: {exc}", flush=True)
-            return 10.0, [], "?"
+            return 10.0, [], "?", False
 
         if status == 401:
             print("[critical] 401 auth — check VAZIFA_CRITICAL_KEY", flush=True)
-            return 30.0, [], "?"
+            return 30.0, [], "?", False
         if status != 200:
             print(f"[critical] poll HTTP {status}: {body}", flush=True)
-            return 10.0, [], "?"
+            return 10.0, [], "?", False
 
         try:
             interval = float(body.get("pollIntervalHintSec") or interval)
@@ -468,9 +488,10 @@ class CriticalAlertPoller:
             alerts = []
         has = bool(body.get("hasCritical"))
         count = int(body.get("count") or len(alerts))
+        who = str(body.get("username") or "?")
         if not has or count == 0 or not alerts:
-            return interval, [], str(body.get("username") or "?")
-        return interval, alerts, str(body.get("username") or "?")
+            return interval, [], who, True
+        return interval, alerts, who, True
 
     def _ack_pending(self) -> None:
         ids = [aid for aid in self._pending if not aid.startswith("_noid_")]
@@ -487,21 +508,37 @@ class CriticalAlertPoller:
             print(f"[critical] ack error: {exc}", flush=True)
         self._pending.clear()
 
+    def _take_server_alerts(self, incoming: list[dict[str, Any]], who: str) -> None:
+        """Keep only alerts the server still lists. A disabled or spent call drops out."""
+        live = {_alert_id(alert) for alert in incoming if _alert_id(alert)}
+        dropped = [aid for aid in self._pending if aid not in live and not aid.startswith("_noid_")]
+        for aid in dropped:
+            self._pending.pop(aid, None)
+        if dropped:
+            print(
+                f"[critical] dropped {len(dropped)} alert(s) no longer pending "
+                f"(left={len(self._pending)})",
+                flush=True,
+            )
+        if not incoming:
+            return
+        added = _merge_alerts(self._pending, incoming)
+        if added:
+            print(
+                f"[critical] +{added} new alert(s) for {who} "
+                f"(pending={len(self._pending)}) — will summarize on next speak",
+                flush=True,
+            )
+            # New message during a retry wave: speak ASAP (don't wait full gap)
+            if self._attempt > 0:
+                self._next_attempt_at = min(self._next_attempt_at, time.time())
+
     def _loop(self) -> None:
         interval = self.default_interval
         while not self._stop.is_set():
-            interval, incoming, who = self._poll_once()
-            if incoming:
-                added = _merge_alerts(self._pending, incoming)
-                if added:
-                    print(
-                        f"[critical] +{added} new alert(s) for {who} "
-                        f"(pending={len(self._pending)}) — will summarize on next speak",
-                        flush=True,
-                    )
-                    # New message during a retry wave: speak ASAP (don't wait full gap)
-                    if self._attempt > 0:
-                        self._next_attempt_at = min(self._next_attempt_at, time.time())
+            interval, incoming, who, poll_ok = self._poll_once()
+            if poll_ok:
+                self._take_server_alerts(incoming, who)
 
             if not self._pending:
                 self._attempt = 0
@@ -515,7 +552,8 @@ class CriticalAlertPoller:
                 self._stop.wait(max(0.5, wait))
                 continue
 
-            if self._attempt >= self.max_attempts:
+            dial_once = all(_is_dial_once(alert) for alert in self._pending.values())
+            if not dial_once and self._attempt >= self.max_attempts:
                 print(
                     f"[critical] gave up after {self.max_attempts} attempts "
                     f"({len(self._pending)} still pending) — will try again later",
@@ -532,13 +570,18 @@ class CriticalAlertPoller:
                 f"({len(self._pending)} alert(s), ring {self.ring_sec:.0f}s)",
                 flush=True,
             )
-            spoken_ok = False
+            result = AnnounceResult(played=False, rang=False)
             try:
-                spoken_ok = bool(self.announce(list(self._pending.values())))
+                raw = self.announce(list(self._pending.values()))
+                if isinstance(raw, AnnounceResult):
+                    result = raw
+                else:
+                    result = AnnounceResult(played=bool(raw), rang=bool(raw))
             except Exception as exc:  # noqa: BLE001
                 print(f"[critical] announce failed: {exc}", flush=True)
 
-            if spoken_ok:
+            # A one-time ping rings once. No answer still counts; a busy line can retry.
+            if result.played or (dial_once and result.rang):
                 self._ack_pending()
                 self._attempt = 0
                 self._next_attempt_at = 0.0
