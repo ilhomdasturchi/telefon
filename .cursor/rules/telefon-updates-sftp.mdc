@@ -20,4 +20,4 @@ SFTP publish target (maps to that media folder):
 - Password: `simsim@qiyinekan`
 - Remote dir: `/telefon/`
 
-After `npm run build`, artifacts upload automatically via Paramiko SFTP into `/telefon/` (`npm run upload:update` to retry). Credentials live in `.env` (`TELEFON_SFTP_*`, `TELEFON_UPDATE_*`). Do not commit real passwords to git-tracked examples.
+After `npm run build`, artifacts upload automatically via Paramiko SFTP into `/telefon/` (`npm run upload:update` to retry). Use `npm run build:shell` to skip PyInstaller when only the UI changed. Zip uses store-for-binaries; SFTP skips unchanged files via `.sha256` sidecars. Credentials live in `.env` (`TELEFON_SFTP_*`, `TELEFON_UPDATE_*`). Do not commit real passwords to git-tracked examples.

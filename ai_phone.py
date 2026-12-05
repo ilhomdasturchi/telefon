@@ -46,6 +46,40 @@ from greeting import pick_random_phrase, play_random_greeting, play_wav
 from rtp_bridge import RtpBridge
 from sip_pbx import CallSession, SipPbx
 
+# Held for process lifetime so a second AiPhone.exe exits immediately.
+_INSTANCE_MUTEX = None
+
+
+def _claim_single_instance() -> bool:
+    """Windows only: one AiPhone process. Second launch returns False."""
+    global _INSTANCE_MUTEX
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    # use_last_error=True — plain windll.GetLastError is unreliable after CreateMutexW.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [
+        wintypes.LPVOID,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateMutexW(None, False, "Local\\AiPhoneTelefonSingleInstance")
+    if not handle:
+        return True
+    already = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    if already:
+        kernel32.CloseHandle(handle)
+        return False
+    _INSTANCE_MUTEX = handle
+    return True
+
+
 # Idle states for silence watchdog
 _IDLE_ACTIVE = "active"
 _IDLE_OFFERED = "offered"
@@ -470,6 +504,11 @@ def main() -> int:
     if args.uninstall_autostart:
         remove_autostart()
         return 0
+
+    if not _claim_single_instance():
+        print("AiPhone is already running — refusing a second instance.", flush=True)
+        return 0
+
     if not args.no_autostart:
         ensure_autostart()
 

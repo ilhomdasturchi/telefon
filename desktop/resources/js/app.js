@@ -6,6 +6,8 @@ const DEFAULT_UPDATE_URL =
   FALLBACK_UPDATE_URL;
 
 const STORAGE_UPDATE = "updateUrl";
+const STORAGE_AUTOSTART = "autostartPref"; // "on" | "off" — missing means default on
+const STORAGE_AUTOUPDATE = "autoUpdatePref"; // "on" | "off" — missing means default on
 const STATE_FILE = "update-state.json";
 const BACKEND_EXE = "AiPhone.exe";
 const LOG_REL = "logs/aiphone.log";
@@ -18,6 +20,7 @@ const $ = (id) => document.getElementById(id);
 let callApiPort =
   (typeof NL_CALL_API_PORT === "string" && NL_CALL_API_PORT.trim()) || "5090";
 const shellNotes = [];
+let backendToggleBusy = false;
 
 function appDir() {
   return (typeof NL_PATH === "string" && NL_PATH) || ".";
@@ -143,41 +146,45 @@ async function isBackendRunning() {
   }
 }
 
-async function startBackend() {
-  const exe = toAbs(BACKEND_EXE);
-  if (!(await pathExists(exe))) {
-    throw new Error(`Missing ${BACKEND_EXE} in ${appDir()}`);
-  }
-  if (await isBackendRunning()) {
-    await note("Backend already running");
-    return;
-  }
+let backendStartLock = null;
 
-  await note(`Starting ${exe}`);
-  // Prefer spawnProcess (tracks child); fallback to cmd start
-  try {
-    await Neutralino.os.spawnProcess(`${quoteCmd(exe)} --no-autostart`, appDir());
-  } catch (err) {
-    await note(`spawnProcess failed (${err.message || err}); trying cmd start`);
+async function startBackend() {
+  // One in-flight start only — stops Telefon from launching two AiPhone.exe.
+  if (backendStartLock) return backendStartLock;
+  backendStartLock = (async () => {
+    const exe = toAbs(BACKEND_EXE);
+    if (!(await pathExists(exe))) {
+      throw new Error(`Missing ${BACKEND_EXE} in ${appDir()}`);
+    }
+    if (await isBackendRunning()) {
+      await note("Backend already running");
+      return;
+    }
+
+    await note(`Starting ${exe}`);
+    // Detached start only — Neutralino spawnProcess has crashed the shell on Windows
     await exec(
       `cmd /c start "AiPhone" /D ${quoteCmd(appDir())} ${quoteCmd(exe)} --no-autostart`,
       { background: true },
     );
-  }
 
-  for (let i = 0; i < 10; i++) {
-    await new Promise((r) => setTimeout(r, 400));
-    if (await isBackendRunning()) {
-      await note("Backend process is up");
-      return;
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      if (await isBackendRunning()) {
+        await note("Backend process is up");
+        return;
+      }
     }
-  }
-  const logTail = (await readText(LOG_REL, "")).trim().split(/\r?\n/).slice(-8).join(" | ");
-  throw new Error(
-    logTail
-      ? `Backend did not stay running. Log: ${logTail}`
-      : `Backend did not stay running (no ${LOG_REL} yet). Check GEMINI_API_KEY in .env`,
-  );
+    const logTail = (await readText(LOG_REL, "")).trim().split(/\r?\n/).slice(-8).join(" | ");
+    throw new Error(
+      logTail
+        ? `Backend did not stay running. Log: ${logTail}`
+        : `Backend did not stay running (no ${LOG_REL} yet). Check GEMINI_API_KEY in .env`,
+    );
+  })().finally(() => {
+    backendStartLock = null;
+  });
+  return backendStartLock;
 }
 
 async function stopBackend() {
@@ -186,21 +193,43 @@ async function stopBackend() {
   await exec(`taskkill /IM AiPhone.exe /F`);
 }
 
+function phoneLabel(st) {
+  const ext = st.extension || "101";
+  if (st.busy) return `in call (${ext})`;
+  if (st.registered) return `registered (${ext})`;
+  return `waiting (${ext})`;
+}
+
+/** Webview fetch to the call API is cross-origin and fails without CORS. */
+async function readLocalJson(url) {
+  try {
+    const res = await fetch(url, { cache: "no-store" });
+    if (res.ok) return await res.json();
+  } catch {
+    /* fall through to curl */
+  }
+  try {
+    const res = await exec(`curl.exe -sS -m 2 ${quoteCmd(url)}`);
+    const out = String(res.stdOut || "")
+      .replace(/^\uFEFF/, "")
+      .trim();
+    if (!out.startsWith("{")) return null;
+    return JSON.parse(out);
+  } catch {
+    return null;
+  }
+}
+
 async function fetchStatus() {
   const ports = Array.from(
     new Set([String(callApiPort), "5090", "8088"].filter(Boolean)),
   );
   for (const port of ports) {
     for (const path of ["/api/status", "/api/health"]) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}${path}`, { cache: "no-store" });
-        if (!res.ok) continue;
-        const body = await res.json();
-        callApiPort = String(body.callApiPort || port);
-        return body;
-      } catch {
-        /* try next */
-      }
+      const body = await readLocalJson(`http://127.0.0.1:${port}${path}`);
+      if (!body || typeof body !== "object") continue;
+      callApiPort = String(body.callApiPort || port);
+      return body;
     }
   }
   return null;
@@ -210,6 +239,10 @@ function setBadge(running) {
   const el = $("backendBadge");
   el.textContent = running ? "Backend on" : "Backend off";
   el.className = `badge ${running ? "badge-on" : "badge-off"}`;
+  const sw = $("chkBackend");
+  if (sw && !backendToggleBusy) {
+    sw.checked = !!running;
+  }
 }
 
 async function refreshStatus() {
@@ -234,9 +267,7 @@ async function refreshStatus() {
     $("stPhone").textContent = "starting…";
     $("stCallApi").textContent = `http://127.0.0.1:${callApiPort}`;
   } else {
-    $("stPhone").textContent = st.registered
-      ? `registered (${st.extension || "101"})`
-      : `waiting (${st.extension || "101"})`;
+    $("stPhone").textContent = phoneLabel(st);
     $("stCallApi").textContent = st.callApiEnabled
       ? `enabled :${st.callApiPort || callApiPort}`
       : `status only :${st.callApiPort || callApiPort}`;
@@ -280,14 +311,72 @@ async function refreshLogs() {
   if (shell.trim()) parts.push(shell.trim());
   if (backend.trim()) parts.push(backend.trim());
   const view = $("logView");
-  view.textContent = parts.join("\n\n---\n\n") || "(no log file yet — click Enable)";
+  view.textContent = parts.join("\n\n---\n\n") || "(no log file yet — turn Backend on)";
   view.scrollTop = view.scrollHeight;
+}
+
+async function clearBackendLogViaApi() {
+  const ports = Array.from(
+    new Set([String(callApiPort), "5090", "8088"].filter(Boolean)),
+  );
+  for (const port of ports) {
+    const url = `http://127.0.0.1:${port}/api/logs/clear`;
+    try {
+      const res = await exec(`curl.exe -sS -m 2 -f -X POST ${quoteCmd(url)}`);
+      const out = String(res.stdOut || "").trim();
+      if ((!res.exitCode || res.exitCode === 0) && out.includes('"ok"')) return true;
+    } catch {
+      /* try next */
+    }
+  }
+  return false;
+}
+
+function psLiteral(path) {
+  return `'${String(path).replace(/'/g, "''")}'`;
+}
+
+async function truncateLogFile(rel) {
+  const abs = toAbs(rel);
+  const p = psLiteral(abs);
+  // Single-quoted path: double quotes here make cmd.exe launch the .log in Notepad.
+  await exec(
+    `powershell -NoProfile -Command "$p=${p}; $dir=Split-Path -Parent $p; if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }; if (Test-Path -LiteralPath $p) { Clear-Content -LiteralPath $p -Force -ErrorAction Stop } else { New-Item -ItemType File -Force -Path $p | Out-Null }"`,
+  );
 }
 
 async function clearLogs() {
   shellNotes.length = 0;
-  await writeText(LOG_REL, "");
-  await writeText(SHELL_LOG_REL, "");
+  const view = $("logView");
+  if (view) view.textContent = "(clearing…)";
+
+  let backendCleared = false;
+  try {
+    if (await isBackendRunning()) {
+      backendCleared = await clearBackendLogViaApi();
+    }
+  } catch {
+    backendCleared = false;
+  }
+
+  try {
+    await truncateLogFile(SHELL_LOG_REL);
+  } catch (err) {
+    await note(`Could not clear shell.log: ${err.message || err}`);
+  }
+
+  if (!backendCleared) {
+    try {
+      await truncateLogFile(LOG_REL);
+    } catch (err) {
+      await note(
+        `Could not clear aiphone.log while backend holds it: ${err.message || err}`,
+      );
+    }
+  }
+
+  shellNotes.length = 0;
+  await note("Logs cleared");
   await refreshLogs();
 }
 
@@ -303,18 +392,143 @@ async function getAutostartEnabled() {
   }
 }
 
-async function setAutostart(enabled) {
-  if (NL_OS !== "Windows") return;
-  const exe = joinPath(appDir(), "telefon.exe");
-  if (enabled) {
-    await exec(
-      `reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v Telefon /t REG_SZ /d ${quoteCmd(exe)} /f`,
-    );
-    await note("Autostart enabled");
-  } else {
-    await exec(`reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v Telefon /f`);
-    await note("Autostart disabled");
+async function readAutostartPref() {
+  try {
+    const v = String((await Neutralino.storage.getData(STORAGE_AUTOSTART)) || "")
+      .trim()
+      .toLowerCase();
+    if (v === "on" || v === "off") return v;
+  } catch {
+    /* first run */
   }
+  return null; // default: on
+}
+
+async function writeAutostartPref(enabled) {
+  try {
+    await Neutralino.storage.setData(STORAGE_AUTOSTART, enabled ? "on" : "off");
+  } catch {
+    /* ignore */
+  }
+}
+
+async function setAutostart(enabled) {
+  if (NL_OS !== "Windows") return false;
+  const exe = joinPath(appDir(), "telefon.exe");
+  const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+  if (enabled) {
+    const res = await exec(
+      `reg add "${key}" /v Telefon /t REG_SZ /d ${quoteCmd(exe)} /f`,
+    );
+    if (res.exitCode && res.exitCode !== 0) {
+      await note(`Autostart failed: ${String(res.stdErr || res.stdOut || res.exitCode).trim()}`);
+      return false;
+    }
+    await writeAutostartPref(true);
+    await note("Starts with Windows");
+    return true;
+  }
+  const res = await exec(`reg delete "${key}" /v Telefon /f`);
+  if (res.exitCode && res.exitCode !== 0 && !/unable to find/i.test(String(res.stdErr || ""))) {
+    await note(`Could not turn off autostart: ${String(res.stdErr || res.stdOut || "").trim()}`);
+    return false;
+  }
+  await writeAutostartPref(false);
+  await note("Does not start with Windows");
+  return true;
+}
+
+/** Default ON. Respects a saved off preference. Syncs the Run registry key. */
+async function ensureAutostartDefault() {
+  const pref = await readAutostartPref();
+  const wantOn = pref !== "off";
+  const on = await getAutostartEnabled();
+  if (wantOn && !on) {
+    const ok = await setAutostart(true);
+    $("chkAutostart").checked = ok ? true : await getAutostartEnabled();
+    return;
+  }
+  if (!wantOn && on) {
+    await setAutostart(false);
+  }
+  $("chkAutostart").checked = wantOn && (await getAutostartEnabled());
+}
+
+let quitting = false;
+
+async function quitApp() {
+  if (quitting) return;
+  quitting = true;
+  try {
+    await stopBackend();
+  } catch {
+    /* still exit the shell */
+  }
+  try {
+    await Neutralino.app.exit();
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Only one telefon.exe UI. A second launch focuses the first window and
+ * kills the extras (including this process if it is not the oldest).
+ * Returns false when this process should stop.
+ */
+async function enforceSingleShellInstance() {
+  if (NL_OS !== "Windows") return true;
+  const rel = ".tmp/single-instance.ps1";
+  const script = [
+    "Add-Type -TypeDefinition @'",
+    "using System;",
+    "using System.Runtime.InteropServices;",
+    "public class TelefonWin {",
+    "  [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);",
+    "  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);",
+    "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr hWnd);",
+    "}",
+    "'@",
+    "$all = @(Get-Process -Name 'telefon' -ErrorAction SilentlyContinue | Sort-Object StartTime, Id)",
+    "if ($all.Count -le 1) { Write-Output 'solo'; exit 0 }",
+    "$keep = $all[0]",
+    "$h = $keep.MainWindowHandle",
+    "if ($h -ne [IntPtr]::Zero) {",
+    "  if ([TelefonWin]::IsIconic($h)) { [void][TelefonWin]::ShowWindow($h, 9) }",
+    "  [void][TelefonWin]::ShowWindow($h, 5)",
+    "  [void][TelefonWin]::SetForegroundWindow($h)",
+    "}",
+    "try { (New-Object -ComObject WScript.Shell).AppActivate($keep.Id) | Out-Null } catch {}",
+    "$all | Select-Object -Skip 1 | ForEach-Object {",
+    "  Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue",
+    "}",
+    "Write-Output 'culled'",
+  ].join("\r\n");
+  await writeText(rel, script);
+  let out = "";
+  try {
+    const res = await exec(
+      `powershell -NoProfile -ExecutionPolicy Bypass -File ${quoteCmd(toAbs(rel))}`,
+    );
+    out = String(res.stdOut || "")
+      .replace(/\uFEFF/g, "")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .pop();
+  } catch {
+    // Stop-Process may kill this process mid-exec — treat as duplicate.
+    out = "culled";
+  }
+  if (out === "culled") {
+    try {
+      await Neutralino.app.exit();
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+  return true;
 }
 
 function manifestUrlFromUpdateUrl(updateUrl) {
@@ -372,6 +586,63 @@ async function downloadToFile(url, destAbs) {
   }
 }
 
+/** Load HTTPS text via PowerShell — webview fetch is blocked without CORS. */
+async function fetchTextUrl(url) {
+  const res = await exec(
+    `powershell -NoProfile -Command "(Invoke-WebRequest -Uri ${quoteCmd(url)} -UseBasicParsing).Content"`,
+  );
+  const out = String(res.stdOut || "")
+    .replace(/^\uFEFF/, "")
+    .trim();
+  if ((res.exitCode && res.exitCode !== 0) || !out) {
+    const err = String(res.stdErr || "").trim();
+    throw new Error(err || `Fetch failed (exit ${res.exitCode || 1})`);
+  }
+  return out;
+}
+
+async function readAutoUpdatePref() {
+  try {
+    const v = String((await Neutralino.storage.getData(STORAGE_AUTOUPDATE)) || "")
+      .trim()
+      .toLowerCase();
+    if (v === "on" || v === "off") return v;
+  } catch {
+    /* first run */
+  }
+  return null; // default: on
+}
+
+async function isAutoUpdateEnabled() {
+  return (await readAutoUpdatePref()) !== "off";
+}
+
+async function setAutoUpdateEnabled(enabled) {
+  try {
+    await Neutralino.storage.setData(STORAGE_AUTOUPDATE, enabled ? "on" : "off");
+  } catch {
+    /* ignore */
+  }
+  const el = $("chkAutoUpdate");
+  if (el) el.checked = !!enabled;
+  await note(enabled ? "Auto-update on" : "Auto-update off");
+  return true;
+}
+
+async function ensureAutoUpdateDefault() {
+  const on = await isAutoUpdateEnabled();
+  const el = $("chkAutoUpdate");
+  if (el) el.checked = on;
+  if ((await readAutoUpdatePref()) == null) {
+    await Neutralino.storage.setData(STORAGE_AUTOUPDATE, "on");
+  }
+}
+
+async function maybeAutoCheckUpdates() {
+  if (!(await isAutoUpdateEnabled())) return false;
+  return checkForUpdates({ apply: true });
+}
+
 async function checkForUpdates({ apply = true } = {}) {
   let updateUrl = ($("inpUpdateUrl").value || "").trim() || DEFAULT_UPDATE_URL;
   $("inpUpdateUrl").value = updateUrl;
@@ -385,9 +656,7 @@ async function checkForUpdates({ apply = true } = {}) {
 
   let manifest;
   try {
-    const res = await fetch(manifestUrl, { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    manifest = await res.json();
+    manifest = JSON.parse(await fetchTextUrl(manifestUrl));
   } catch (err) {
     await note(`Update check failed: ${err.message || err}`);
     return false;
@@ -451,8 +720,9 @@ async function checkForUpdates({ apply = true } = {}) {
       `set "APPDIR=${appDir()}"`,
       `set "SRC=${source}"`,
       'cd /d "%APPDIR%"',
-      "timeout /t 2 /nobreak >nul",
-      "taskkill /IM telefon.exe /F >nul 2>&1",
+      "timeout /t 3 /nobreak >nul",
+      // Wait for clean shell exit; avoid /F kill (triggers Windows crash dialog)
+      'powershell -NoProfile -Command "for($i=0;$i -lt 30;$i++){ if(-not (Get-Process -Name telefon -EA SilentlyContinue)){exit 0}; Start-Sleep -m 500 }; exit 0"',
       "taskkill /IM AiPhone.exe /F >nul 2>&1",
       "timeout /t 1 /nobreak >nul",
       'xcopy /E /Y /I "%SRC%\\*" "%APPDIR%\\" >nul',
@@ -473,40 +743,60 @@ async function checkForUpdates({ apply = true } = {}) {
 }
 
 async function initWindowCloseBehavior() {
-  try {
-    await Neutralino.os.setTray({
-      icon: "/resources/icons/appIcon.png",
-      menuItems: [
-        { id: "show", text: "Show Telefon" },
-        { id: "sep", text: "-" },
-        { id: "quit", text: "Quit shell (keep backend)" },
-        { id: "quitAll", text: "Quit shell + backend" },
-      ],
-    });
-  } catch (err) {
-    await note(`Tray unavailable: ${err.message || err}`);
+  // Windows Neutralino 5.5 loads the tray PNG through resources::getFile,
+  // so the path must be a bundled resource (not a loose file next to the exe).
+  let trayOk = false;
+  const iconCandidates = [
+    "/resources/icons/trayIcon.png",
+    "/icons/trayIcon.png",
+    "/resources/icons/appIcon.png",
+  ];
+  for (const icon of iconCandidates) {
+    try {
+      await Neutralino.os.setTray({
+        icon,
+        menuItems: [
+          { id: "open", text: "Open" },
+          { text: "-" },
+          { id: "exit", text: "Exit" },
+        ],
+      });
+      trayOk = true;
+      await note(`Tray ready (${icon})`);
+      break;
+    } catch (err) {
+      await note(`Tray skip ${icon}: ${err.message || err}`);
+    }
   }
+  if (!trayOk) await note("Tray icon failed — X will minimize instead of hide");
 
   await Neutralino.events.on("trayMenuItemClicked", async (ev) => {
-    const id = ev && ev.detail && ev.detail.id;
-    if (id === "show") {
-      await Neutralino.window.show();
-      await Neutralino.window.focus();
-    } else if (id === "quit") {
-      await Neutralino.app.exit();
-    } else if (id === "quitAll") {
-      await stopBackend();
-      await Neutralino.app.exit();
+    const detail = (ev && ev.detail) || {};
+    const id = String(detail.id || "");
+    if (id === "open") {
+      try {
+        await Neutralino.window.show();
+        await Neutralino.window.focus();
+      } catch {
+        /* ignore */
+      }
     }
+    if (id === "exit") await quitApp();
   });
 
   await Neutralino.events.on("windowClose", async () => {
-    await Neutralino.window.hide();
+    try {
+      if (trayOk) await Neutralino.window.hide();
+      else await Neutralino.window.minimize();
+    } catch {
+      /* ignore */
+    }
   });
 }
 
 async function init() {
-  await Neutralino.init();
+  if (!(await enforceSingleShellInstance())) return;
+
   await note(`App dir: ${appDir()}`);
 
   let updateUrl = DEFAULT_UPDATE_URL;
@@ -520,33 +810,53 @@ async function init() {
 
   await loadEnvIntoForm();
   try {
-    $("chkAutostart").checked = await getAutostartEnabled();
-  } catch {
+    await ensureAutostartDefault();
+  } catch (err) {
     $("chkAutostart").checked = false;
+    await note(`Autostart setup failed: ${err.message || err}`);
+  }
+  try {
+    await ensureAutoUpdateDefault();
+  } catch {
+    if ($("chkAutoUpdate")) $("chkAutoUpdate").checked = true;
   }
 
-  $("btnEnable").addEventListener("click", async () => {
+  $("chkBackend").addEventListener("change", async (ev) => {
+    const wantOn = !!ev.target.checked;
+    backendToggleBusy = true;
+    ev.target.disabled = true;
     try {
-      await startBackend();
-    } catch (err) {
-      await note(String(err.message || err));
+      if (wantOn) {
+        try {
+          await startBackend();
+        } catch (err) {
+          await note(String(err.message || err));
+        }
+      } else {
+        await stopBackend();
+      }
+    } finally {
+      backendToggleBusy = false;
+      ev.target.disabled = false;
+      await refreshStatus();
+      await refreshLogs();
     }
-    await refreshStatus();
-    await refreshLogs();
-  });
-  $("btnDisable").addEventListener("click", async () => {
-    await stopBackend();
-    await refreshStatus();
-    await refreshLogs();
   });
   $("btnSaveIp").addEventListener("click", () =>
     saveIpAndRestart().catch((e) => note(String(e.message || e))),
   );
   $("btnReloadIp").addEventListener("click", () => loadEnvIntoForm().then(refreshStatus));
   $("btnRefreshLogs").addEventListener("click", () => refreshLogs());
-  $("btnClearLogs").addEventListener("click", () => clearLogs());
+  $("btnClearLogs").addEventListener("click", () =>
+    clearLogs().catch((e) => note(String(e.message || e))),
+  );
   $("chkAutostart").addEventListener("change", async (ev) => {
-    await setAutostart(!!ev.target.checked);
+    const want = !!ev.target.checked;
+    const ok = await setAutostart(want);
+    if (!ok) ev.target.checked = await getAutostartEnabled();
+  });
+  $("chkAutoUpdate").addEventListener("change", async (ev) => {
+    await setAutoUpdateEnabled(!!ev.target.checked);
   });
   $("btnSaveUpdateUrl").addEventListener("click", async () => {
     const v = $("inpUpdateUrl").value.trim() || DEFAULT_UPDATE_URL;
@@ -581,11 +891,20 @@ async function init() {
     refreshLogs().catch(() => {});
   }, 4000);
   setTimeout(() => {
-    checkForUpdates({ apply: true }).catch((e) => note(String(e.message || e)));
+    maybeAutoCheckUpdates().catch((e) => note(String(e.message || e)));
   }, 5000);
   setInterval(() => {
-    checkForUpdates({ apply: true }).catch(() => {});
+    maybeAutoCheckUpdates().catch(() => {});
   }, UPDATE_POLL_MS);
 }
 
-Neutralino.events.on("ready", init);
+Neutralino.init();
+Neutralino.events.on("ready", () => {
+  init().catch((err) => {
+    const msg = String((err && err.message) || err);
+    const el = $("updateMsg");
+    if (el) el.textContent = `Init failed: ${msg}`;
+    const st = $("stUpdate");
+    if (st) st.textContent = `Init failed: ${msg}`;
+  });
+});

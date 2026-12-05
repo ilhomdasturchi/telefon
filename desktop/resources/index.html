@@ -13,9 +13,27 @@
       <p class="sub">AiPhone control shell</p>
     </div>
     <div class="top-actions">
-      <span id="backendBadge" class="badge badge-off">Backend off</span>
-      <button type="button" id="btnEnable" class="btn primary">Enable</button>
-      <button type="button" id="btnDisable" class="btn">Disable</button>
+      <label class="top-toggle" title="Start Telefon when Windows signs in">
+        <span class="top-toggle-label">Auto-start</span>
+        <span class="switch">
+          <input id="chkAutostart" type="checkbox" role="switch" aria-label="Auto-start" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+      <label class="top-toggle" title="Check and install updates automatically">
+        <span class="top-toggle-label">Auto-update</span>
+        <span class="switch">
+          <input id="chkAutoUpdate" type="checkbox" role="switch" aria-label="Auto-update" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+      <label class="top-toggle" title="Backend">
+        <span id="backendBadge" class="badge badge-off">Backend off</span>
+        <span class="switch">
+          <input type="checkbox" id="chkBackend" role="switch" aria-label="Backend" />
+          <span class="switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
     </div>
   </header>
 
@@ -54,11 +72,7 @@
     </section>
 
     <section class="panel">
-      <h2>Autostart &amp; update</h2>
-      <label class="check">
-        <input id="chkAutostart" type="checkbox" />
-        <span>Start Telefon at Windows login</span>
-      </label>
+      <h2>Update</h2>
       <label class="field">
         <span>Update URL</span>
         <input id="inpUpdateUrl" type="url" spellcheck="false" />

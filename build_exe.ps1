@@ -1,9 +1,18 @@
-# Build AiPhone.exe (windowless) + Neutralino shell + portable zip + update.json
+﻿# Build AiPhone.exe (windowless) + Neutralino shell + portable zip + update.json
 # Output:
 #   dist\AiPhone.exe
 #   dist\telefon-portable\   (run telefon.exe here)
 #   dist\telefon.zip
 #   dist\update.json
+#
+# Flags:
+#   -ShellOnly   reuse existing dist\AiPhone.exe (skip PyInstaller)
+#   -SkipUpload  pack only; do not SFTP
+param(
+    [switch]$ShellOnly,
+    [switch]$SkipUpload
+)
+
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
@@ -28,7 +37,10 @@ function Publish-TelefonUpdate {
         return
     }
     Write-Host "Uploading update artifacts via SFTP..."
-    python -m pip install -q paramiko
+    python -c "import paramiko" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        python -m pip install -q paramiko
+    }
     python (Join-Path $Root "scripts\upload_telefon_update.py")
     if ($LASTEXITCODE -ne 0) { throw "SFTP upload failed" }
 }
@@ -81,23 +93,31 @@ function Ensure-NeutralinoBinaries {
     }
 }
 
-Write-Host "Installing build + runtime deps..."
-python -m pip install -q --upgrade pip
-python -m pip install -q -r requirements-runtime.txt pyinstaller
-
-# Remove old onedir output so it doesn't confuse deploy
-$OldDir = Join-Path $Root "dist\AiPhone"
-if (Test-Path $OldDir) {
-    Write-Host "Removing old folder build dist\AiPhone ..."
-    Remove-Item -Recurse -Force $OldDir
-}
-
-Write-Host "Running PyInstaller (onefile, windowless)..."
-python -m PyInstaller --noconfirm --clean AiPhone.spec
-
 $Exe = Join-Path $Root "dist\AiPhone.exe"
-if (-not (Test-Path $Exe)) {
-    throw "Build failed: $Exe not found"
+if ($ShellOnly) {
+    if (-not (Test-Path $Exe)) {
+        throw "ShellOnly requires existing $Exe — run a full build first"
+    }
+    Write-Host "ShellOnly: reusing $Exe"
+} else {
+    Write-Host "Ensuring build + runtime deps..."
+    python -c "import PyInstaller, dotenv" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        python -m pip install -q -r requirements-runtime.txt pyinstaller
+    }
+
+    # Remove old onedir output so it doesn't confuse deploy
+    $OldDir = Join-Path $Root "dist\AiPhone"
+    if (Test-Path $OldDir) {
+        Write-Host "Removing old folder build dist\AiPhone ..."
+        Remove-Item -Recurse -Force $OldDir
+    }
+
+    Write-Host "Running PyInstaller (onefile, windowless)..."
+    python -m PyInstaller --noconfirm --clean AiPhone.spec
+    if (-not (Test-Path $Exe)) {
+        throw "Build failed: $Exe not found"
+    }
 }
 
 Copy-Item (Join-Path $Root ".env.example") (Join-Path $Root "dist\.env.example") -Force
@@ -112,7 +132,8 @@ Ensure-NeutralinoBinaries
 Write-Host "Building Neutralino shell..."
 Push-Location (Join-Path $Root "desktop")
 try {
-    neu build --release 2>&1
+    # Without --release: skip neu's extra distribution zip (we pack our own).
+    neu build 2>&1
     if ($LASTEXITCODE -ne 0) { throw "neu build failed with exit $LASTEXITCODE" }
 } finally {
     Pop-Location
@@ -135,32 +156,49 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Portable "logs") | Out-Nul
 
 Copy-Item $NeuExe (Join-Path $Portable "telefon.exe") -Force
 Copy-Item $NeuRes (Join-Path $Portable "resources.neu") -Force
+$TrayIcon = Join-Path $Root "desktop\resources\icons\trayIcon.png"
+if (Test-Path $TrayIcon) {
+    Copy-Item $TrayIcon (Join-Path $Portable "trayIcon.png") -Force
+}
 Copy-Item $Exe (Join-Path $Portable "AiPhone.exe") -Force
 Copy-Item (Join-Path $Root "dist\.env.example") (Join-Path $Portable ".env.example") -Force
 if (Test-Path (Join-Path $Root "dist\.env")) {
     Copy-Item (Join-Path $Root "dist\.env") (Join-Path $Portable ".env") -Force
 }
 
-# Copy WebView2 loader / extra files from neu dist if present
+# Windows-only extras (WebView2 loader etc). Skip linux/mac neu binaries — they bloat the zip.
+$skipNeu = @(
+    (Split-Path $NeuExe -Leaf),
+    "resources.neu",
+    "telefon-linux_arm64",
+    "telefon-linux_armhf",
+    "telefon-linux_x64",
+    "telefon-mac_arm64",
+    "telefon-mac_universal",
+    "telefon-mac_x64"
+)
 Get-ChildItem $NeuDist -File | Where-Object {
-    $_.Name -notin @((Split-Path $NeuExe -Leaf), "resources.neu")
+    $_.Name -notin $skipNeu -and $_.Name -notmatch '^telefon-(linux|mac)'
 } | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $Portable $_.Name) -Force
 }
 
-$Zip = Join-Path $Root "dist\telefon.zip"
-if (Test-Path $Zip) { Remove-Item -Force $Zip }
-Compress-Archive -Path (Join-Path $Portable "*") -DestinationPath $Zip -Force
-
-$hash = (Get-FileHash -Algorithm SHA256 -Path $Zip).Hash.ToLowerInvariant()
 $version = "1.0.0"
 $configPath = Join-Path $Root "desktop\neutralino.config.json"
 if (Test-Path $configPath) {
     try {
-        $cfg = Get-Content $configPath -Raw | ConvertFrom-Json
+        $raw = [System.IO.File]::ReadAllText($configPath)
+        $cfg = $raw | ConvertFrom-Json
         if ($cfg.version) { $version = [string]$cfg.version }
     } catch { }
 }
+
+$Zip = Join-Path $Root "dist\telefon.zip"
+Write-Host "Packing telefon.zip (fast store for binaries)..."
+$zipJsonLine = python (Join-Path $Root "scripts\make_telefon_zip.py") 2>&1 | Tee-Object -Variable zipOut | Select-Object -Last 1
+if ($LASTEXITCODE -ne 0) { throw "zip failed: $zipOut" }
+$zipMeta = $zipJsonLine | ConvertFrom-Json
+$hash = [string]$zipMeta.sha256
 
 $manifest = [ordered]@{
     version     = $version
@@ -169,16 +207,21 @@ $manifest = [ordered]@{
     publishedAt = (Get-Date).ToUniversalTime().ToString("o")
 }
 $ManifestPath = Join-Path $Root "dist\update.json"
-($manifest | ConvertTo-Json -Depth 5) | Set-Content -Path $ManifestPath -Encoding utf8
+$manifestJson = ($manifest | ConvertTo-Json -Depth 5)
+# utf8 no BOM — avoids Neutralino/client parse issues
+[System.IO.File]::WriteAllText($ManifestPath, $manifestJson)
 
-# Local install starts "up to date" vs this build's package hash
+# Local portable folder: mark current build as installed
 $state = [ordered]@{
     sha256    = $hash
     version   = $version
     url       = $manifest.url
     checkedAt = $manifest.publishedAt
 }
-($state | ConvertTo-Json -Depth 5) | Set-Content -Path (Join-Path $Portable "update-state.json") -Encoding utf8
+[System.IO.File]::WriteAllText(
+    (Join-Path $Portable "update-state.json"),
+    ($state | ConvertTo-Json -Depth 5)
+)
 
 # Also stage a launcher copy name for manual / Update URL hosting
 $DistTelefonExe = Join-Path $Root "dist\telefon.exe"
@@ -196,7 +239,11 @@ Write-Host "  SHA-256 : $hash"
 Write-Host "  Check URL: $UpdateUrl"
 Write-Host ""
 
-Publish-TelefonUpdate -ManifestPath $ManifestPath -ZipPath $Zip -ExePath $DistTelefonExe
+if ($SkipUpload) {
+    Write-Host "SkipUpload: not publishing to SFTP."
+} else {
+    Publish-TelefonUpdate
+}
 
 Write-Host ""
 Write-Host "Public check/download:"
