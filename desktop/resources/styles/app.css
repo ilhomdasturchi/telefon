@@ -41,6 +41,15 @@ body {
   font-weight: 700;
 }
 
+.top h1 .ver {
+  margin-left: 0.35rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  vertical-align: middle;
+}
+
 .sub {
   margin: 0.15rem 0 0;
   color: var(--muted);
@@ -225,6 +234,15 @@ input[type="number"] {
   border-color: color-mix(in srgb, var(--danger) 35%, var(--line));
 }
 
+.btn[hidden] {
+  display: none !important;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .row {
   display: flex;
   gap: 0.5rem;
@@ -238,6 +256,7 @@ input[type="number"] {
 }
 
 .row.between h2 { margin: 0; }
+.row.between .hint { margin: 0; min-height: 0; }
 
 
 .badge {

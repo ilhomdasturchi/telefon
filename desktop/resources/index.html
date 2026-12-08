@@ -9,7 +9,7 @@
 <body>
   <header class="top">
     <div>
-      <h1>Telefon</h1>
+      <h1>Telefon <span id="appVersion" class="ver"></span></h1>
       <p class="sub">AiPhone control shell</p>
     </div>
     <div class="top-actions">
@@ -78,7 +78,8 @@
         <input id="inpUpdateUrl" type="url" spellcheck="false" />
       </label>
       <div class="row">
-        <button type="button" id="btnCheckUpdate" class="btn primary">Check for updates</button>
+        <button type="button" id="btnCheckUpdate" class="btn">Check for updates</button>
+        <button type="button" id="btnInstallUpdate" class="btn primary" hidden>Relaunch &amp; install</button>
         <button type="button" id="btnSaveUpdateUrl" class="btn">Save URL</button>
       </div>
       <p id="updateMsg" class="hint"></p>
@@ -87,6 +88,7 @@
     <section class="panel panel-logs">
       <div class="row between">
         <h2>Logs</h2>
+        <span class="hint">Latest 1000 lines</span>
         <div class="row">
           <button type="button" id="btnRefreshLogs" class="btn">Refresh</button>
           <button type="button" id="btnClearLogs" class="btn danger">Clear logs</button>

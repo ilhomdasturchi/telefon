@@ -33,6 +33,11 @@ def _quote(value: str) -> str:
     return f'"{value}"'
 
 
+# KX-HDV130 reads Allow. Without SUBSCRIBE it asks for voicemail, gets 405,
+# paints "голосовое сообщение", then dials itself (101) and shows error 003.
+SIP_ALLOW = "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER, SUBSCRIBE, NOTIFY"
+
+
 @dataclass
 class SipMessage:
     start_line: str
@@ -185,6 +190,14 @@ class CallSession:
     remote_ext: str = ""
 
 
+@dataclass
+class MwiDialog:
+    """In-dialog MWI subscription. NOTIFY CSeq must increase per dialog."""
+
+    notify_from: str
+    cseq: int
+
+
 class SipPbx:
     def __init__(
         self,
@@ -214,6 +227,7 @@ class SipPbx:
         self.on_call_ended = on_call_ended
         self.realm = "telefon-local"
         self.registrations: dict[str, Registration] = {}
+        self._mwi: dict[str, MwiDialog] = {}
         self.call: Optional[CallSession] = None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -275,6 +289,7 @@ class SipPbx:
             handler = {
                 "REGISTER": self._handle_register,
                 "OPTIONS": self._handle_options,
+                "SUBSCRIBE": self._handle_subscribe,
                 "INVITE": self._handle_invite_in,
                 "ACK": self._handle_ack,
                 "BYE": self._handle_bye,
@@ -307,8 +322,9 @@ class SipPbx:
         reason: str,
         extra_headers: Optional[list[str]] = None,
         body: str = "",
+        to_override: Optional[str] = None,
     ) -> None:
-        to = req.header("To")
+        to = req.header("To") if to_override is None else to_override
         if code >= 200 and "tag=" not in to.lower():
             to = f"{to};tag={uuid.uuid4().hex[:8]}"
         headers = [
@@ -320,7 +336,7 @@ class SipPbx:
             f"CSeq: {req.header('CSeq')}",
             f"Contact: <sip:pbx@{self.advertise_ip}:{self.sip_port}>",
             f"User-Agent: telefon-pbx/1.0",
-            "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER",
+            SIP_ALLOW,
         ]
         if extra_headers:
             headers.extend(extra_headers)
@@ -400,6 +416,8 @@ class SipPbx:
             endpoint = req.source
             contact = f"<sip:{to_user}@{endpoint[0]}:{endpoint[1]}>"
 
+        previous = self.registrations.get(to_user)
+        fresh = previous is None or not previous.alive
         self.registrations[to_user] = Registration(
             username=to_user,
             contact=contact if contact.startswith("<") else f"<{contact}>",
@@ -417,6 +435,125 @@ class SipPbx:
                 f"Expires: {expires}",
             ],
         )
+        if fresh:
+            self._push_mwi_off(to_user, endpoint)
+
+    def _mwi_body(self, user: str) -> str:
+        return (
+            "Messages-Waiting: no\r\n"
+            f"Message-Account: sip:{user}@{self.advertise_ip}\r\n"
+            "Voice-Message: 0/0 (0/0)\r\n"
+        )
+
+    def _send_mwi_notify(
+        self,
+        user: str,
+        dest: tuple[str, int],
+        notify_from: str,
+        notify_to: str,
+        call_id: str,
+        cseq: int,
+        expires: int,
+        terminated: bool = False,
+    ) -> None:
+        body = self._mwi_body(user)
+        branch = f"z9hG4bK{uuid.uuid4().hex}"
+        if terminated:
+            sub_state = "terminated;reason=timeout"
+        else:
+            sub_state = f"active;expires={max(int(expires), 0)}"
+        request_uri = f"sip:{user}@{dest[0]}:{dest[1]}"
+        packet = "\r\n".join(
+            [
+                f"NOTIFY {request_uri} SIP/2.0",
+                f"Via: SIP/2.0/UDP {self.advertise_ip}:{self.sip_port};branch={branch};rport",
+                "Max-Forwards: 70",
+                f"From: {notify_from}",
+                f"To: {notify_to}",
+                f"Call-ID: {call_id}",
+                f"CSeq: {cseq} NOTIFY",
+                f"Contact: <sip:{user}@{self.advertise_ip}:{self.sip_port}>",
+                "User-Agent: telefon-pbx/1.0",
+                SIP_ALLOW,
+                "Event: message-summary",
+                f"Subscription-State: {sub_state}",
+                "Content-Type: application/simple-message-summary",
+                f"Content-Length: {len(body.encode('utf-8'))}",
+                "",
+                body,
+            ]
+        )
+        self._emit(f"[mwi] NOTIFY {user} messages-waiting=no -> {dest[0]}:{dest[1]}")
+        self._send(packet, dest)
+
+    def _push_mwi_off(self, user: str, dest: tuple[str, int]) -> None:
+        """Unsolicited MWI clear. HDV130 lights the lamp if SUBSCRIBE was rejected."""
+        tag = uuid.uuid4().hex[:8]
+        self._send_mwi_notify(
+            user=user,
+            dest=dest,
+            notify_from=f"<sip:{user}@{self.advertise_ip}>;tag={tag}",
+            notify_to=f"<sip:{user}@{dest[0]}:{dest[1]}>",
+            call_id=uuid.uuid4().hex,
+            cseq=1,
+            expires=3600,
+        )
+
+    def _handle_subscribe(self, req: SipMessage) -> None:
+        event = req.header("Event").split(";", 1)[0].strip().lower()
+        if event != "message-summary":
+            self._reply(req, 489, "Bad Event")
+            return
+
+        user = get_user_from_uri(req.header("From")) or get_user_from_uri(req.header("To"))
+        if user not in self.accounts:
+            self._reply(req, 403, "Forbidden")
+            return
+
+        expires = 3600
+        exp_hdr = req.header("Expires")
+        if exp_hdr.isdigit():
+            expires = int(exp_hdr)
+
+        call_id = req.header("Call-ID")
+        to_hdr = req.header("To")
+        with self._lock:
+            prev = self._mwi.get(call_id)
+        if "tag=" in to_hdr.lower():
+            our_to = to_hdr
+        elif prev:
+            our_to = prev.notify_from
+        else:
+            our_to = f"{to_hdr};tag={uuid.uuid4().hex[:8]}"
+        cseq = (prev.cseq + 1) if prev else 1
+
+        reg = self.registrations.get(user)
+        dest = reg.endpoint if reg and reg.alive else req.source
+        terminated = expires == 0
+
+        self._reply(
+            req,
+            200,
+            "OK",
+            [f"Expires: {expires}", "Event: message-summary"],
+            to_override=our_to,
+        )
+        self._send_mwi_notify(
+            user=user,
+            dest=dest,
+            notify_from=our_to,
+            notify_to=req.header("From"),
+            call_id=call_id,
+            cseq=cseq,
+            expires=expires,
+            terminated=terminated,
+        )
+        with self._lock:
+            if terminated:
+                self._mwi.pop(call_id, None)
+            else:
+                self._mwi[call_id] = MwiDialog(notify_from=our_to, cseq=cseq)
+        self._emit(f"[mwi] SUBSCRIBE {user} -> no messages (expires={expires})")
 
     def _handle_options(self, req: SipMessage) -> None:
         self._reply(req, 200, "OK", ["Accept: application/sdp"])
@@ -497,7 +634,7 @@ class SipPbx:
             f"CSeq: {req.header('CSeq')}",
             f"Contact: <sip:pbx@{self.advertise_ip}:{self.sip_port}>",
             "User-Agent: telefon-pbx/1.0",
-            "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER",
+            SIP_ALLOW,
         ]
         if body:
             headers.append("Content-Type: application/sdp")
@@ -785,7 +922,7 @@ class SipPbx:
                 f"CSeq: {cseq}",
                 f"Contact: <sip:{caller_user}@{self.advertise_ip}:{self.sip_port}>",
                 "User-Agent: telefon-pbx/1.0",
-                "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER",
+                SIP_ALLOW,
                 "Content-Type: application/sdp",
                 f"Content-Length: {len(sdp.encode('utf-8'))}",
                 "",

@@ -1,4 +1,4 @@
-/* global Neutralino, NL_PATH, NL_OS, NL_DEFAULT_UPDATE_URL, NL_CALL_API_PORT */
+/* global Neutralino, NL_PATH, NL_OS, NL_APPVERSION, NL_DEFAULT_UPDATE_URL, NL_CALL_API_PORT, NL_APP_VERSION */
 
 const FALLBACK_UPDATE_URL = "https://marvar.id/media/telefon/telefon.exe";
 const DEFAULT_UPDATE_URL =
@@ -12,8 +12,11 @@ const STATE_FILE = "update-state.json";
 const BACKEND_EXE = "AiPhone.exe";
 const LOG_REL = "logs/aiphone.log";
 const SHELL_LOG_REL = "logs/shell.log";
+const LOG_UI_MAX_LINES = 1000;
+const LOG_READ_WHOLE_MAX_BYTES = 512 * 1024;
 const ENV_REL = ".env";
 const UPDATE_POLL_MS = 15 * 60 * 1000;
+const UPDATE_AUTO_APPLY_MS = 5 * 60 * 1000;
 
 const $ = (id) => document.getElementById(id);
 
@@ -21,6 +24,11 @@ let callApiPort =
   (typeof NL_CALL_API_PORT === "string" && NL_CALL_API_PORT.trim()) || "5090";
 const shellNotes = [];
 let backendToggleBusy = false;
+let updateBusy = false;
+/** @type {null | { version: string, sha256: string, source: string, packageUrl: string, deadline: number }} */
+let pendingUpdate = null;
+let autoApplyTimer = null;
+let countdownTimer = null;
 
 function appDir() {
   return (typeof NL_PATH === "string" && NL_PATH) || ".";
@@ -40,7 +48,7 @@ function quoteCmd(path) {
   return `"${String(path).replace(/"/g, "")}"`;
 }
 
-function note(msg) {
+function note(msg, opts = {}) {
   const line = `[shell] ${new Date().toISOString()} ${msg}`;
   shellNotes.push(line);
   if (shellNotes.length > 80) shellNotes.shift();
@@ -48,12 +56,30 @@ function note(msg) {
   if (el) el.textContent = msg;
   const st = $("stUpdate");
   if (st) st.textContent = msg;
-  return appendShellLog(line).catch(() => {});
+  // Never await disk logging — a stuck PowerShell log write blocked update checks.
+  if (opts.log !== false) appendShellLog(line).catch(() => {});
 }
 
 async function appendShellLog(line) {
-  const prev = await readText(SHELL_LOG_REL, "");
-  await writeText(SHELL_LOG_REL, `${prev}${line}\n`);
+  const abs = toAbs(SHELL_LOG_REL);
+  const parent = abs.replace(/[/\\][^/\\]+$/, "");
+  try {
+    await Neutralino.filesystem.createDirectory(parent);
+  } catch {
+    /* exists */
+  }
+  let prev = "";
+  try {
+    prev = await Neutralino.filesystem.readFile(abs);
+  } catch {
+    prev = "";
+  }
+  let next = `${prev}${line}\n`;
+  const lines = next.split(/\r?\n/);
+  if (lines.length > LOG_UI_MAX_LINES + 50) {
+    next = `${lines.slice(-(LOG_UI_MAX_LINES)).join("\n")}\n`;
+  }
+  await Neutralino.filesystem.writeFile(abs, next);
 }
 
 async function exec(cmd, opts = {}) {
@@ -303,16 +329,60 @@ async function saveIpAndRestart() {
   await refreshLogs();
 }
 
+function lastLogLines(text, maxLines) {
+  const lines = String(text || "").split(/\r?\n/);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length <= maxLines) return lines.join("\n");
+  return lines.slice(lines.length - maxLines).join("\n");
+}
+
+async function readLogTail(rel, maxLines) {
+  let size = 0;
+  try {
+    const st = await Neutralino.filesystem.getStats(toAbs(rel));
+    size = Number(st.size || 0);
+  } catch {
+    return "";
+  }
+  if (!Number.isFinite(size) || size <= 0) return "";
+  if (size <= LOG_READ_WHOLE_MAX_BYTES) {
+    return lastLogLines(await readText(rel, ""), maxLines);
+  }
+  const p = psLiteral(toAbs(rel));
+  try {
+    const res = await exec(
+      `powershell -NoProfile -Command "$p=${p}; if (Test-Path -LiteralPath $p) { Get-Content -LiteralPath $p -Tail ${maxLines} -Encoding utf8 -ErrorAction SilentlyContinue }"`,
+    );
+    return String(res.stdOut || "");
+  } catch {
+    return "";
+  }
+}
+
+let refreshLogsBusy = false;
+
 async function refreshLogs() {
-  const backend = await readText(LOG_REL, "");
-  const shell = await readText(SHELL_LOG_REL, "");
-  const parts = [];
-  if (shellNotes.length) parts.push(shellNotes.join("\n"));
-  if (shell.trim()) parts.push(shell.trim());
-  if (backend.trim()) parts.push(backend.trim());
-  const view = $("logView");
-  view.textContent = parts.join("\n\n---\n\n") || "(no log file yet — turn Backend on)";
-  view.scrollTop = view.scrollHeight;
+  if (refreshLogsBusy) return;
+  refreshLogsBusy = true;
+  try {
+    const backend = await readLogTail(LOG_REL, LOG_UI_MAX_LINES);
+    const shell = await readLogTail(SHELL_LOG_REL, LOG_UI_MAX_LINES);
+    const parts = [];
+    if (shellNotes.length) parts.push(shellNotes.join("\n"));
+    if (shell.trim()) parts.push(shell.trim());
+    if (backend.trim()) parts.push(backend.trim());
+    const view = $("logView");
+    if (!view) return;
+    const text =
+      lastLogLines(parts.join("\n\n---\n\n"), LOG_UI_MAX_LINES) ||
+      "(no log file yet — turn Backend on)";
+    if (view.textContent !== text) {
+      view.textContent = text;
+      view.scrollTop = view.scrollHeight;
+    }
+  } finally {
+    refreshLogsBusy = false;
+  }
 }
 
 async function clearBackendLogViaApi() {
@@ -574,23 +644,191 @@ async function writeUpdateState(state) {
   await writeText(STATE_FILE, JSON.stringify(state, null, 2));
 }
 
-async function downloadToFile(url, destAbs) {
-  const dl = await exec(
-    `powershell -NoProfile -Command "Invoke-WebRequest -Uri ${quoteCmd(url)} -OutFile ${quoteCmd(destAbs)}; if (-not (Test-Path ${quoteCmd(destAbs)})) { exit 1 }"`,
+function formatBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return `${v} B`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+  return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatCountdown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function setInstallButtonVisible(show) {
+  const btn = $("btnInstallUpdate");
+  if (!btn) return;
+  if (show) btn.removeAttribute("hidden");
+  else btn.setAttribute("hidden", "");
+}
+
+function setUpdateBusyUi(busy) {
+  const check = $("btnCheckUpdate");
+  const install = $("btnInstallUpdate");
+  if (check) check.disabled = !!busy;
+  if (install && pendingUpdate && !busy) install.disabled = false;
+  if (install && busy) install.disabled = true;
+}
+
+function clearAutoApplyTimers() {
+  if (autoApplyTimer) {
+    clearTimeout(autoApplyTimer);
+    autoApplyTimer = null;
+  }
+  if (countdownTimer) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+function refreshPendingUpdateMessage() {
+  if (!pendingUpdate) return;
+  const left = pendingUpdate.deadline - Date.now();
+  const ver = pendingUpdate.version || pendingUpdate.sha256.slice(0, 12);
+  if (left <= 0) {
+    note(`Update ${ver} ready — installing…`, { log: false });
+    return;
+  }
+  note(
+    `Update ${ver} downloaded. Relaunch now, or auto in ${formatCountdown(left)}.`,
+    { log: false },
   );
-  if (dl.exitCode && dl.exitCode !== 0) {
-    throw new Error(`Download failed (exit ${dl.exitCode})`);
+}
+
+function armAutoApply() {
+  clearAutoApplyTimers();
+  if (!pendingUpdate) return;
+  pendingUpdate.deadline = Date.now() + UPDATE_AUTO_APPLY_MS;
+  setInstallButtonVisible(true);
+  setUpdateBusyUi(false);
+  const ver = pendingUpdate.version || pendingUpdate.sha256.slice(0, 12);
+  note(
+    `Update ${ver} ready. Click Relaunch & install, or wait 5 minutes for auto install.`,
+  );
+  refreshPendingUpdateMessage();
+  countdownTimer = setInterval(() => {
+    if (!pendingUpdate) {
+      clearAutoApplyTimers();
+      return;
+    }
+    refreshPendingUpdateMessage();
+  }, 1000);
+  autoApplyTimer = setTimeout(() => {
+    applyPreparedUpdate().catch((err) =>
+      note(`Auto-install failed: ${err.message || err}`),
+    );
+  }, UPDATE_AUTO_APPLY_MS);
+}
+
+async function readRemoteSize(url) {
+  try {
+    const res = await exec(
+      `curl.exe -sS -m 15 -L -I ${quoteCmd(url)}`,
+    );
+    const headers = String(res.stdOut || "");
+    const match = headers.match(/content-length:\s*(\d+)/i);
+    const n = match ? parseInt(match[1], 10) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function downloadToFile(url, destAbs, onProgress) {
+  const doneAbs = `${destAbs}.done`;
+  const progressCb = typeof onProgress === "function" ? onProgress : null;
+  await exec(
+    `powershell -NoProfile -Command "Remove-Item -Force ${quoteCmd(destAbs)},${quoteCmd(doneAbs)} -ErrorAction SilentlyContinue"`,
+  );
+  const total = await readRemoteSize(url);
+  if (progressCb) progressCb(0, total);
+
+  const runner = joinPath(appDir(), "_update_download.ps1");
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$url = ${psLiteral(url)}`,
+    `$out = ${psLiteral(destAbs)}`,
+    `$done = ${psLiteral(doneAbs)}`,
+    "try {",
+    "  $dir = Split-Path -Parent $out",
+    "  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }",
+    "  & curl.exe -fsS -L --connect-timeout 20 --max-time 1800 -o $out $url",
+    "  if ($LASTEXITCODE -ne 0) { throw \"curl exit $LASTEXITCODE\" }",
+    "  if (-not (Test-Path -LiteralPath $out)) { throw 'file missing after download' }",
+    "  Set-Content -LiteralPath $done -Value 'ok' -Encoding ascii",
+    "} catch {",
+    "  Set-Content -LiteralPath $done -Value (\"err:\" + $_.Exception.Message) -Encoding utf8",
+    "}",
+  ].join("\r\n");
+  await writeText("_update_download.ps1", script);
+  await exec(`powershell -NoProfile -File ${quoteCmd(runner)}`, {
+    background: true,
+  });
+
+  const started = Date.now();
+  while (Date.now() - started < 30 * 60 * 1000) {
+    let doneText = "";
+    try {
+      doneText = String(await Neutralino.filesystem.readFile(doneAbs)).trim();
+    } catch {
+      doneText = "";
+    }
+    if (doneText) {
+      if (doneText.toLowerCase().startsWith("err:")) {
+        throw new Error(doneText.slice(4).trim() || "Download failed");
+      }
+      break;
+    }
+    let size = 0;
+    try {
+      const st = await Neutralino.filesystem.getStats(destAbs);
+      size = Number(st.size || 0);
+    } catch {
+      size = 0;
+    }
+    if (progressCb) progressCb(size, total);
+    await new Promise((r) => setTimeout(r, 700));
+  }
+
+  let finalDone = "";
+  try {
+    finalDone = String(await Neutralino.filesystem.readFile(doneAbs)).trim();
+  } catch {
+    finalDone = "";
+  }
+  if (!finalDone) throw new Error("Download timed out");
+  if (finalDone.toLowerCase().startsWith("err:")) {
+    throw new Error(finalDone.slice(4).trim() || "Download failed");
   }
   if (!(await pathExists(destAbs))) {
     throw new Error("Download failed: file missing");
   }
+  if (progressCb) {
+    try {
+      const st = await Neutralino.filesystem.getStats(destAbs);
+      progressCb(Number(st.size || 0), total || Number(st.size || 0));
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    await Neutralino.filesystem.remove(doneAbs);
+  } catch {
+    /* ignore */
+  }
+  try {
+    await Neutralino.filesystem.remove(runner);
+  } catch {
+    /* ignore */
+  }
 }
 
-/** Load HTTPS text via PowerShell — webview fetch is blocked without CORS. */
+/** Load HTTPS text via curl — webview fetch is blocked without CORS. */
 async function fetchTextUrl(url) {
-  const res = await exec(
-    `powershell -NoProfile -Command "(Invoke-WebRequest -Uri ${quoteCmd(url)} -UseBasicParsing).Content"`,
-  );
+  const res = await exec(`curl.exe -fsS -m 20 -L ${quoteCmd(url)}`);
   const out = String(res.stdOut || "")
     .replace(/^\uFEFF/, "")
     .trim();
@@ -640,70 +878,86 @@ async function ensureAutoUpdateDefault() {
 
 async function maybeAutoCheckUpdates() {
   if (!(await isAutoUpdateEnabled())) return false;
-  return checkForUpdates({ apply: true });
+  return checkForUpdates();
 }
 
-async function checkForUpdates({ apply = true } = {}) {
-  let updateUrl = ($("inpUpdateUrl").value || "").trim() || DEFAULT_UPDATE_URL;
-  $("inpUpdateUrl").value = updateUrl;
-  try {
-    await Neutralino.storage.setData(STORAGE_UPDATE, updateUrl);
-  } catch {
-    /* ignore */
-  }
-  const manifestUrl = manifestUrlFromUpdateUrl(updateUrl);
-  await note(`Checking ${manifestUrl}`);
-
-  let manifest;
-  try {
-    manifest = JSON.parse(await fetchTextUrl(manifestUrl));
-  } catch (err) {
-    await note(`Update check failed: ${err.message || err}`);
-    return false;
-  }
-
-  const remoteHash = String(manifest.sha256 || "").trim().toLowerCase();
-  const packageUrl = String(manifest.url || "").trim();
-  if (!remoteHash || !packageUrl) {
-    await note("Invalid update.json (need sha256 + url)");
-    return false;
-  }
-
-  const state = await readUpdateState();
-  const localHash = String(state.sha256 || "").trim().toLowerCase();
-  if (localHash && localHash === remoteHash) {
-    await note(`Up to date (${manifest.version || remoteHash.slice(0, 12)})`);
-    return false;
-  }
-
-  await note(`Update available: ${manifest.version || "new"}`);
-  if (!apply) return true;
-
+async function prepareUpdatePackage(manifest, remoteHash, packageUrl) {
   const staging = joinPath(appDir(), "_update_staging");
   const zipPath = joinPath(appDir(), "_update_package.zip");
+  const version = String(manifest.version || "new");
 
-  try {
-    await exec(
-      `powershell -NoProfile -Command "Remove-Item -Recurse -Force ${quoteCmd(staging)} -ErrorAction SilentlyContinue"`,
-    );
-    await downloadToFile(packageUrl, zipPath);
-    const got = await fileSha256(zipPath);
-    if (got !== remoteHash) {
-      throw new Error(`Hash mismatch (got ${got.slice(0, 12)}…)`);
+  await note(`Update available: ${version}. Downloading…`);
+  await exec(
+    `powershell -NoProfile -Command "Remove-Item -Recurse -Force ${quoteCmd(staging)} -ErrorAction SilentlyContinue"`,
+  );
+
+  await downloadToFile(packageUrl, zipPath, (loaded, total) => {
+    if (total > 0) {
+      const pct = Math.min(100, Math.round((loaded / total) * 100));
+      note(
+        `Downloading ${version}: ${formatBytes(loaded)} / ${formatBytes(total)} (${pct}%)`,
+        { log: false },
+      );
+    } else {
+      note(`Downloading ${version}: ${formatBytes(loaded)}…`, { log: false });
     }
-    await exec(
-      `powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path ${quoteCmd(staging)} | Out-Null; Expand-Archive -Path ${quoteCmd(zipPath)} -DestinationPath ${quoteCmd(staging)} -Force"`,
-    );
+  });
 
-    const list = await exec(
-      `powershell -NoProfile -Command "$i=Get-ChildItem -Force ${quoteCmd(staging)}; if ($i.Count -eq 1 -and $i[0].PSIsContainer) { $i[0].FullName } else { '' }"`,
-    );
-    const inner = String(list.stdOut || "").trim();
-    const source = inner || staging;
+  await note(`Verifying ${version}…`);
+  const got = await fileSha256(zipPath);
+  if (got !== remoteHash) {
+    throw new Error(`Hash mismatch (got ${got.slice(0, 12)}…)`);
+  }
 
+  await note(`Unpacking ${version}…`);
+  await exec(
+    `powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path ${quoteCmd(staging)} | Out-Null; Expand-Archive -Path ${quoteCmd(zipPath)} -DestinationPath ${quoteCmd(staging)} -Force"`,
+  );
+
+  const list = await exec(
+    `powershell -NoProfile -Command "$i=Get-ChildItem -Force ${quoteCmd(staging)}; if ($i.Count -eq 1 -and $i[0].PSIsContainer) { $i[0].FullName } else { '' }"`,
+  );
+  const inner = String(list.stdOut || "").trim();
+  const source = inner || staging;
+
+  const stagedState = {
+    sha256: remoteHash,
+    version,
+    url: packageUrl,
+    checkedAt: new Date().toISOString(),
+    staged: true,
+  };
+  await Neutralino.filesystem.writeFile(
+    joinPath(source, STATE_FILE),
+    JSON.stringify(stagedState, null, 2),
+  );
+
+  pendingUpdate = {
+    version,
+    sha256: remoteHash,
+    source,
+    packageUrl,
+    deadline: Date.now() + UPDATE_AUTO_APPLY_MS,
+  };
+  armAutoApply();
+  return true;
+}
+
+async function applyPreparedUpdate() {
+  if (!pendingUpdate) {
+    await note("No update ready to install");
+    return false;
+  }
+  if (updateBusy) return false;
+  updateBusy = true;
+  clearAutoApplyTimers();
+  setUpdateBusyUi(true);
+
+  const { source, version, sha256, packageUrl } = pendingUpdate;
+  try {
     const newState = {
-      sha256: remoteHash,
-      version: manifest.version || "",
+      sha256,
+      version,
       url: packageUrl,
       checkedAt: new Date().toISOString(),
     };
@@ -727,18 +981,83 @@ async function checkForUpdates({ apply = true } = {}) {
       "timeout /t 1 /nobreak >nul",
       'xcopy /E /Y /I "%SRC%\\*" "%APPDIR%\\" >nul',
       'del /f /q "%APPDIR%\\_update_package.zip" >nul 2>&1',
+      'del /f /q "%APPDIR%\\_update_package.zip.done" >nul 2>&1',
+      'del /f /q "%APPDIR%\\_update_download.ps1" >nul 2>&1',
       'rmdir /s /q "%APPDIR%\\_update_staging" >nul 2>&1',
       'start "" "%APPDIR%\\telefon.exe"',
       'del "%~f0"',
     ].join("\r\n");
     await Neutralino.filesystem.writeFile(applyCmd, script);
-    await note("Installing update and restarting…");
+    await note(`Installing ${version || "update"} and restarting…`);
     await exec(`cmd /c start "" ${quoteCmd(applyCmd)}`, { background: true });
     await Neutralino.app.exit();
     return true;
   } catch (err) {
+    updateBusy = false;
+    setUpdateBusyUi(false);
+    armAutoApply();
+    await note(`Install failed: ${err.message || err}`);
+    return false;
+  }
+}
+
+async function checkForUpdates() {
+  if (updateBusy) {
+    // Previous check can get stuck on a hung network call — allow a manual retry.
+    updateBusy = false;
+    setUpdateBusyUi(false);
+    await note("Retrying update check…");
+  }
+  if (pendingUpdate) {
+    setInstallButtonVisible(true);
+    refreshPendingUpdateMessage();
+    return true;
+  }
+
+  updateBusy = true;
+  setUpdateBusyUi(true);
+  try {
+    let updateUrl = ($("inpUpdateUrl").value || "").trim() || DEFAULT_UPDATE_URL;
+    $("inpUpdateUrl").value = updateUrl;
+    try {
+      await Neutralino.storage.setData(STORAGE_UPDATE, updateUrl);
+    } catch {
+      /* ignore */
+    }
+    const manifestUrl = manifestUrlFromUpdateUrl(updateUrl);
+    await note(`Checking ${manifestUrl}`);
+
+    let manifest;
+    try {
+      manifest = JSON.parse(await fetchTextUrl(manifestUrl));
+    } catch (err) {
+      await note(`Update check failed: ${err.message || err}`);
+      return false;
+    }
+
+    const remoteHash = String(manifest.sha256 || "").trim().toLowerCase();
+    const packageUrl = String(manifest.url || "").trim();
+    if (!remoteHash || !packageUrl) {
+      await note("Invalid update.json (need sha256 + url)");
+      return false;
+    }
+
+    const state = await readUpdateState();
+    const localHash = String(state.sha256 || "").trim().toLowerCase();
+    if (localHash && localHash === remoteHash) {
+      await note(`Up to date (${manifest.version || remoteHash.slice(0, 12)})`);
+      setInstallButtonVisible(false);
+      return false;
+    }
+
+    return await prepareUpdatePackage(manifest, remoteHash, packageUrl);
+  } catch (err) {
     await note(`Update failed: ${err.message || err}`);
     return false;
+  } finally {
+    updateBusy = false;
+    setUpdateBusyUi(false);
+    if (pendingUpdate) setInstallButtonVisible(true);
   }
 }
 
@@ -794,9 +1113,25 @@ async function initWindowCloseBehavior() {
   });
 }
 
+function currentAppVersion() {
+  const fromNeu =
+    (typeof NL_APPVERSION === "string" && NL_APPVERSION.trim()) ||
+    (typeof NL_APP_VERSION === "string" && NL_APP_VERSION.trim()) ||
+    "";
+  return fromNeu || "1.0.8";
+}
+
+function showAppVersion() {
+  const el = $("appVersion");
+  if (!el) return;
+  const v = currentAppVersion();
+  el.textContent = v ? `v${v.replace(/^v/i, "")}` : "";
+}
+
 async function init() {
   if (!(await enforceSingleShellInstance())) return;
 
+  showAppVersion();
   await note(`App dir: ${appDir()}`);
 
   let updateUrl = DEFAULT_UPDATE_URL;
@@ -864,7 +1199,13 @@ async function init() {
     await Neutralino.storage.setData(STORAGE_UPDATE, v);
     await note("Update URL saved");
   });
-  $("btnCheckUpdate").addEventListener("click", () => checkForUpdates({ apply: true }));
+  $("btnCheckUpdate").addEventListener("click", () =>
+    checkForUpdates().catch((e) => note(String(e.message || e))),
+  );
+  $("btnInstallUpdate").addEventListener("click", () =>
+    applyPreparedUpdate().catch((e) => note(String(e.message || e))),
+  );
+  setInstallButtonVisible(false);
 
   await initWindowCloseBehavior();
   await refreshStatus();

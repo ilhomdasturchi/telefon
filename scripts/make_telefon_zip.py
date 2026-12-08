@@ -26,7 +26,12 @@ def main() -> int:
     files: list[Path] = []
     for dirpath, _dirnames, filenames in os.walk(PORTABLE):
         for name in filenames:
-            files.append(Path(dirpath) / name)
+            path = Path(dirpath) / name
+            # Public zip. Never ship the real .env (keys) or runtime logs.
+            rel = path.relative_to(PORTABLE)
+            if path.name == ".env" or (rel.parts and rel.parts[0] == "logs"):
+                continue
+            files.append(path)
     files.sort(key=lambda p: str(p).lower())
 
     if ZIP_PATH.exists():

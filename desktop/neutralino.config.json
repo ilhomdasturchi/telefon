@@ -1,6 +1,6 @@
 {
   "applicationId": "uz.telepat.telefon",
-  "version": "1.0.4",
+  "version": "1.0.8",
   "defaultMode": "window",
   "port": 0,
   "documentRoot": "/resources/",
@@ -22,7 +22,8 @@
   ],
   "globalVariables": {
     "DEFAULT_UPDATE_URL": "https://marvar.id/media/telefon/telefon.exe",
-    "CALL_API_PORT": "5090"
+    "CALL_API_PORT": "5090",
+    "APP_VERSION": "1.0.8"
   },
   "modes": {
     "window": {

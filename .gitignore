@@ -12,4 +12,5 @@ desktop/bin/
 desktop/.tmp/
 desktop/dist/
 *.spec.bak
+graphify-out/
 
