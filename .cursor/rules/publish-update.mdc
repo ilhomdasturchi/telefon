@@ -1,0 +1,26 @@
+---
+description: npm publish + chat # publish packs Telefon and uploads via SFTP
+alwaysApply: true
+---
+
+# Publish update
+
+## npm (primary)
+
+From repo root (`NODE_OPTIONS=--use-system-ca` on this machine):
+
+- `npm run publish` — full pack (PyInstaller + shell + zip) and SFTP upload
+- `npm run publish:shell` — UI/shell only pack + SFTP (reuse existing `AiPhone.exe`)
+- `npm run upload:update` — upload existing `dist/` artifacts only (retry)
+
+## Chat trigger
+
+When the user message contains `# publish`, `#publish`, `pack and send`, or `publish update`:
+
+1. Set `$env:NODE_OPTIONS='--use-system-ca'`.
+2. UI-only changes → `npm run publish:shell`; otherwise → `npm run publish`.
+3. Confirm live `https://marvar.id/media/telefon/update.json`.
+4. Never ship real `.env` in the zip.
+5. Reply short in English with the new version.
+
+Do this immediately. Do not ask for confirmation unless a destructive step is required outside build/upload.
