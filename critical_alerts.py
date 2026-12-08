@@ -286,6 +286,13 @@ def announce_alerts_on_phone(
         print("[critical] phone busy — will retry", flush=True)
         return AnnounceResult(played=False, rang=False)
 
+    from cursor_busy import cursor_busy_reason
+
+    reason = cursor_busy_reason()
+    if reason:
+        print(f"[critical] skip dial — {reason} (will retry)", flush=True)
+        return AnnounceResult(played=False, rang=False)
+
     import tempfile
     from pathlib import Path
 

@@ -282,7 +282,7 @@ function viewHtml(state) {
       const detail = notifyMode === "announce"
         ? "speaks “" + notifyMessage + "”"
         : "rings " + (document.getElementById("notifyRing").value || "2") + "s";
-      watch.textContent = (installed ? "On" : "Off") + " in this project. After a task ends, waits " + idle + "s while you are not busy in Cursor, then " + detail + ". Busy = Cursor focused and you are using it. Outside Cursor always calls.";
+      watch.textContent = (installed ? "On" : "Off") + " in this project. After a task ends, waits " + idle + "s while you are not busy in Cursor, then " + detail + ". Busy = using Cursor or Cursor Speech (mic). Outside Cursor always calls.";
     };
     const setMode = (mode) => {
       notifyMode = mode;
@@ -379,11 +379,16 @@ const presenceDir = path.join(os.homedir(), ".cursor", "telefon-presence");
 const presencePath = path.join(presenceDir, `${process.pid}.json`);
 const FALLBACK_ACTIVE_MS = 10000;
 const PRESENCE_FRESH_MS = 3000;
+const MIC_STICKY_MS = 15000;
+const MIC_REG =
+  "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged";
 
 let log = null;
 let notifyTimer = null;
 let placingCall = false;
 let lastEventAt = 0;
+let micStickyUntil = 0;
+let micCache = { at: 0, live: false };
 
 function trace(message) {
   if (log) {
@@ -395,28 +400,116 @@ function markEvent() {
   lastEventAt = Date.now();
 }
 
-/** This window: focused AND recently used (keyboard/mouse anywhere in it, including chat). */
+/** Windows ConsentStore: LastUsedTimeStop==0 means Cursor still has the mic. */
+function isCursorMicrophoneLive() {
+  const now = Date.now();
+  if (now - micCache.at < 1000) {
+    return micCache.live;
+  }
+  let live = false;
+  try {
+    const { execFileSync } = require("child_process");
+    const out = execFileSync("reg", ["query", MIC_REG, "/s"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 2000,
+    });
+    const blocks = String(out).split(/HKEY_CURRENT_USER\\/i);
+    for (const block of blocks) {
+      if (!/cursor\.exe/i.test(block)) continue;
+      const start = /LastUsedTimeStart\s+REG_QWORD\s+0x([0-9a-f]+)/i.exec(block);
+      const stop = /LastUsedTimeStop\s+REG_QWORD\s+0x([0-9a-f]+)/i.exec(block);
+      const startVal = start ? Number.parseInt(start[1], 16) : 0;
+      const stopVal = stop ? Number.parseInt(stop[1], 16) : 0;
+      if (startVal > 0 && stopVal === 0) {
+        live = true;
+        break;
+      }
+    }
+  } catch {
+    live = false;
+  }
+  micCache = { at: now, live };
+  if (live) {
+    micStickyUntil = now + MIC_STICKY_MS;
+  }
+  return live;
+}
+
+function isCursorSpeechBusy() {
+  if (isCursorMicrophoneLive()) {
+    return true;
+  }
+  return Date.now() < micStickyUntil;
+}
+
+/**
+ * Busy in this Cursor window.
+ * Cursor Speech often keeps focus but clears windowState.active and has no key/mouse
+ * events — so we also treat an open Cursor microphone as busy.
+ */
 function isBusyHere() {
   const state = vscode.window.state;
+  const speech = isCursorSpeechBusy();
   if (!state.focused) {
-    return false;
+    // Speech can keep the mic while focus briefly leaves the window.
+    return speech;
   }
-  if (typeof state.active === "boolean") {
-    return state.active;
+  if (state.active === true) {
+    return true;
   }
-  return Date.now() - lastEventAt < FALLBACK_ACTIVE_MS;
+  if (Date.now() - lastEventAt < FALLBACK_ACTIVE_MS) {
+    return true;
+  }
+  if (speech) {
+    return true;
+  }
+  return false;
 }
 
 function writePresence() {
   try {
     fsSync.mkdirSync(presenceDir, { recursive: true });
-    fsSync.writeFileSync(presencePath, JSON.stringify({ busy: isBusyHere(), at: Date.now() }));
+    const busy = isBusyHere();
+    fsSync.writeFileSync(
+      presencePath,
+      JSON.stringify({
+        busy,
+        speech: isCursorSpeechBusy(),
+        focused: !!vscode.window.state.focused,
+        active: vscode.window.state.active,
+        at: Date.now(),
+      }),
+    );
   } catch {}
 }
 
-/** Busy in any Cursor window. Activity in other apps never counts. */
+function pruneStalePresence() {
+  let names = [];
+  try {
+    names = fsSync.readdirSync(presenceDir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const id = path.basename(name, ".json");
+    if (!/^\d+$/.test(id)) continue;
+    try {
+      process.kill(Number(id), 0);
+    } catch {
+      try {
+        fsSync.rmSync(path.join(presenceDir, name), { force: true });
+      } catch {}
+    }
+  }
+}
+
+/** Busy in any Cursor window, or Cursor speech mic open. */
 function isBusyInCursor() {
   if (isBusyHere()) {
+    return true;
+  }
+  if (isCursorSpeechBusy()) {
     return true;
   }
   let names = [];
@@ -438,7 +531,7 @@ function isBusyInCursor() {
 
 function describeState() {
   const state = vscode.window.state;
-  return `focused=${state.focused} active=${state.active} anyWindowBusy=${isBusyInCursor()}`;
+  return `focused=${state.focused} active=${state.active} speech=${isCursorSpeechBusy()} anyWindowBusy=${isBusyInCursor()}`;
 }
 
 
@@ -551,11 +644,14 @@ function armPending() {
 function watchActivity(context) {
   markEvent();
   writePresence();
+  pruneStalePresence();
   const pendingPoll = setInterval(armPending, 400);
   const presencePoll = setInterval(writePresence, 1000);
+  const prunePoll = setInterval(pruneStalePresence, 30000);
   context.subscriptions.push(
     { dispose: () => clearInterval(pendingPoll) },
     { dispose: () => clearInterval(presencePoll) },
+    { dispose: () => clearInterval(prunePoll) },
     { dispose: () => clearNotifyTimer() },
     { dispose: () => fsSync.rmSync(presencePath, { force: true }) },
     vscode.window.onDidChangeWindowState(() => {

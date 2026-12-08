@@ -31,6 +31,18 @@ def ring_only(
     """INVITE then hang up after ring_seconds (no answer / no TTS required)."""
     if pbx.call:
         return {"ok": False, "error": "busy", "message": "Phone already in a call"}
+    from cursor_busy import cursor_busy_reason
+
+    reason = cursor_busy_reason()
+    if reason:
+        print(f"[call-api] skip ring — {reason}", flush=True)
+        return {
+            "ok": True,
+            "skipped": True,
+            "type": "ring",
+            "error": "cursor_busy",
+            "message": f"Skipped: user busy in Cursor ({reason})",
+        }
     reg = pbx.registrations.get(extension)
     if not reg or not getattr(reg, "alive", True):
         return {

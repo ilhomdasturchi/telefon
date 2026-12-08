@@ -15,6 +15,7 @@ a = Analysis(
         "google.genai.types",
         "free_facts",
         "critical_alerts",
+        "cursor_busy",
         "call_api",
         "prayer_times",
         "edge_tts",

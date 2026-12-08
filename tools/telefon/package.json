@@ -2,7 +2,7 @@
   "name": "telefon",
   "displayName": "Telefon",
   "description": "Phone button that announces or rings through the local call API.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "personal",
   "private": true,
   "engines": {

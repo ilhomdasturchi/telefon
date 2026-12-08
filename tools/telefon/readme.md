@@ -2,10 +2,11 @@ Phone icon on the left activity bar. Click it to speak a message or ring the loc
 
 After an agent task ends, Telefon waits `idleSeconds`, then rings/announces **only if you are not busy in Cursor**.
 
-Busy = Cursor window focused **and** you recently used keyboard/mouse in it (editor, chat, terminal, UI).
+Busy = Cursor focused with recent keyboard/mouse, **or** Cursor Speech has the microphone open.
 
 | Where | What you do | Call? |
 |-------|-------------|-------|
-| Inside Cursor | Doing something | No |
-| Inside Cursor | Staring / idle | Yes |
+| Inside Cursor | Typing / clicking / chat | No |
+| Inside Cursor | Cursor Speech (mic open) | No |
+| Inside Cursor | Staring / idle, mic off | Yes |
 | Outside Cursor | Anything | Yes |
